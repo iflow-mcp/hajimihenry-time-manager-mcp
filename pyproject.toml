@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "time-manager-mcp"
+version = "0.1.0"
+description = "AI-driven time planning MCP (STDIO) server backed by SQLite."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+  "mcp",
+  "pydantic>=2.0",
+]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["time_manager_mcp*"]
+
+[tool.uv]
+dev-dependencies = []

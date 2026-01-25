@@ -1,0 +1,252 @@
+from __future__ import annotations
+
+import json
+import sqlite3
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+from .utils import now_iso
+
+
+def get_db_path() -> Path:
+    return Path.cwd() / "data" / "app.db"
+
+
+def init_db() -> None:
+    db_path = get_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    with sqlite3.connect(str(db_path), timeout=30) as conn:
+        _configure_connection(conn)
+        _init_schema(conn)
+
+
+@contextmanager
+def db_conn() -> Iterator[sqlite3.Connection]:
+    db_path = get_db_path()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(db_path), timeout=30)
+    try:
+        _configure_connection(conn)
+        _init_schema(conn)
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def _configure_connection(conn: sqlite3.Connection) -> None:
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+
+
+def _init_schema(conn: sqlite3.Connection) -> None:
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tasks (
+            task_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            category TEXT NOT NULL CHECK(category IN ('math','python','linux')),
+            course_minutes INTEGER NOT NULL,
+            estimate_factor REAL NOT NULL DEFAULT 1.0,
+            created_at TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS state_current (
+            singleton_id INTEGER PRIMARY KEY CHECK(singleton_id=1),
+            updated_at TEXT NOT NULL,
+            energy TEXT NOT NULL CHECK(energy IN ('low','mid','high')),
+            note TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS task_log (
+            log_id TEXT PRIMARY KEY,
+            ts TEXT NOT NULL,
+            task_id TEXT NOT NULL REFERENCES tasks(task_id),
+            minutes_done INTEGER NOT NULL,
+            note TEXT,
+            raw_input TEXT
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS debt_log (
+            log_id TEXT PRIMARY KEY,
+            ts TEXT NOT NULL,
+            delta_minutes INTEGER NOT NULL,
+            project_tag TEXT,
+            note TEXT,
+            raw_input TEXT
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS plans (
+            plan_id TEXT PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            date TEXT NOT NULL,
+            version INTEGER NOT NULL,
+            energy TEXT NOT NULL CHECK(energy IN ('low','mid','high')),
+            availability_slots_json TEXT NOT NULL,
+            items_json TEXT NOT NULL
+        );
+        """
+    )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value_json TEXT NOT NULL
+        );
+        """
+    )
+
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_tasks_archived ON tasks(archived);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_task_log_ts ON task_log(ts);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_task_log_task_id ON task_log(task_id);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_debt_log_ts ON debt_log(ts);")
+    conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_plans_date_version ON plans(date, version);")
+    conn.execute("CREATE INDEX IF NOT EXISTS idx_plans_date ON plans(date);")
+
+
+def fetch_unarchived_tasks(conn: sqlite3.Connection) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT task_id, title, category, course_minutes, estimate_factor, created_at, archived
+        FROM tasks
+        WHERE archived = 0
+        ORDER BY created_at ASC;
+        """
+    ).fetchall()
+    return [
+        {
+            "task_id": row["task_id"],
+            "title": row["title"],
+            "category": row["category"],
+            "course_minutes": int(row["course_minutes"]),
+            "estimate_factor": float(row["estimate_factor"]),
+            "created_at": row["created_at"],
+            "archived": bool(row["archived"]),
+        }
+        for row in rows
+    ]
+
+
+def fetch_state_current(conn: sqlite3.Connection) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT updated_at, energy, note
+        FROM state_current
+        WHERE singleton_id = 1;
+        """
+    ).fetchone()
+    if row is None:
+        return None
+    return {"updated_at": row["updated_at"], "energy": row["energy"], "note": row["note"]}
+
+
+def compute_debt(conn: sqlite3.Connection) -> dict[str, Any]:
+    current_minutes = int(
+        conn.execute("SELECT COALESCE(SUM(delta_minutes), 0) AS s FROM debt_log;").fetchone()["s"]
+    )
+    rows = conn.execute(
+        """
+        SELECT project_tag, SUM(delta_minutes) AS minutes
+        FROM debt_log
+        GROUP BY project_tag
+        ORDER BY minutes DESC;
+        """
+    ).fetchall()
+    by_project_tag = [
+        {"project_tag": row["project_tag"], "minutes": int(row["minutes"])} for row in rows if row["minutes"] is not None
+    ]
+    return {"current_minutes": current_minutes, "by_project_tag": by_project_tag}
+
+
+def compute_progress(conn: sqlite3.Connection) -> dict[str, Any]:
+    total_estimated = float(
+        conn.execute(
+            """
+            SELECT COALESCE(SUM(course_minutes * estimate_factor), 0) AS s
+            FROM tasks
+            WHERE archived = 0;
+            """
+        ).fetchone()["s"]
+    )
+    total_estimated_minutes = int(round(total_estimated))
+
+    done_minutes = int(
+        conn.execute(
+            """
+            SELECT COALESCE(SUM(l.minutes_done), 0) AS s
+            FROM task_log l
+            JOIN tasks t ON t.task_id = l.task_id
+            WHERE t.archived = 0;
+            """
+        ).fetchone()["s"]
+    )
+
+    ratio = None
+    if total_estimated_minutes > 0:
+        ratio = done_minutes / float(total_estimated_minutes)
+
+    return {
+        "total_estimated_minutes": total_estimated_minutes,
+        "done_minutes": done_minutes,
+        "ratio": ratio,
+    }
+
+
+def get_setting(conn: sqlite3.Connection, key: str) -> Any | None:
+    row = conn.execute("SELECT value_json FROM settings WHERE key = ?;", (key,)).fetchone()
+    if row is None:
+        return None
+    try:
+        return json.loads(row["value_json"])
+    except json.JSONDecodeError:
+        return None
+
+
+def set_settings(conn: sqlite3.Connection, patch: dict[str, Any]) -> list[str]:
+    updated_keys: list[str] = []
+    for key, value in patch.items():
+        value_json = json.dumps(value, ensure_ascii=False)
+        conn.execute(
+            """
+            INSERT INTO settings(key, value_json)
+            VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json;
+            """,
+            (key, value_json),
+        )
+        updated_keys.append(key)
+    return updated_keys
+
+
+def upsert_state_current(conn: sqlite3.Connection, energy: str, note: str) -> str:
+    updated_at = now_iso()
+    conn.execute(
+        """
+        INSERT INTO state_current(singleton_id, updated_at, energy, note)
+        VALUES (1, ?, ?, ?)
+        ON CONFLICT(singleton_id) DO UPDATE SET
+            updated_at = excluded.updated_at,
+            energy = excluded.energy,
+            note = excluded.note;
+        """,
+        (updated_at, energy, note),
+    )
+    return updated_at
+
