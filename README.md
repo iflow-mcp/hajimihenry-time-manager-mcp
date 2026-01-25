@@ -1,55 +1,54 @@
-# Time Manager MCP (STDIO Server)
+# Time Manager MCP（STDIO Server）
 
-一个基于 SQLite 的 MCP STDIO Server：让 Codex/LLM 通过 MCP tools 读写任务、状态、计划与日志，并返回可口播的指标面板数据。
+这是一个基于 SQLite 的 MCP STDIO Server：让 Codex/LLM 通过 MCP tools 读写任务、状态、计划与日志，并返回可口播的指标面板数据。
 
-不提供 GUI；所有“面板数值”由工具计算返回，LLM 负责口播与推理。
+你通常不需要“手动运行”它；更推荐把它作为 MCP Server 配进 Codex CLI，由 Codex 自动拉起。
+
+## 你能得到什么
+
+- 一个本地 SQLite 数据库（默认在 `./data/app.db`），存任务/日志/计划/设置
+- 一组 MCP tools（见下方）供 LLM 调用
 
 ## 环境要求
 
 - Windows 11（其他系统也可用）
 - Python >= 3.11
 
-## 安装
+## 安装（在仓库根目录）
 
-推荐使用 `uv`，也支持 `pip`。
-
-### 方式 A：uv
+推荐用 `uv`，也支持 `pip`。
 
 ```powershell
+# 方式 A：uv
 pip install uv
 uv pip install -e .
+
+# 方式 B：pip
+# pip install -e .
 ```
 
-### 方式 B：pip
+## 数据库位置（重要）
+
+- 默认数据库：`./data/app.db`（相对于启动 MCP Server 时的 `cwd`）
+- 想把数据放到仓库外（推荐）：设置环境变量 `TIME_MANAGER_MCP_DB_PATH`
+
+例如（Windows，建议放 D 盘）：
 
 ```powershell
-pip install -e .
+$env:TIME_MANAGER_MCP_DB_PATH = "D:\\time_manager_mcp\\data\\app.db"
 ```
 
-## 数据库（SQLite）
+## 配置到 Codex CLI（推荐用法）
 
-- 默认位置：`./data/app.db`（相对于启动时的当前工作目录 `cwd`）
-- 可用环境变量覆盖：`TIME_MANAGER_MCP_DB_PATH`（例如 `<ABS_PATH_TO_DB_FILE>`）
-
-## 手动运行（STDIO）
-
-```powershell
-python -m time_manager_mcp
-```
-
-注意：STDIO 模式下不要向 stdout 打印任何内容（会破坏 MCP 通道）；日志输出到 stderr。
-
-## 在 Codex CLI 里添加 MCP Server
-
-### 命令示例
+### 方式 A：`codex mcp add`
 
 ```powershell
 codex mcp add time_manager_mcp -- python -m time_manager_mcp
 ```
 
-### `~/.codex/config.toml` 片段示例
+### 方式 B：编辑 `~/.codex/config.toml`
 
-把 `cwd` 改成你本机的仓库路径：
+把 `cwd` 改成你本机的仓库绝对路径：
 
 ```toml
 [mcp_servers.time_manager_mcp]
@@ -57,6 +56,19 @@ command = "python"
 args = ["-m", "time_manager_mcp"]
 cwd = "<ABS_PATH_TO_THIS_REPO>"
 ```
+
+如果你需要固定数据库路径（推荐），请在启动 Codex 前设置 `TIME_MANAGER_MCP_DB_PATH`，或者把它写进系统环境变量里。
+
+## 可用 Tools（给 LLM 调用）
+
+- `tasks_upsert`
+- `state_set_current`
+- `plan_save_day`
+- `tasklog_append`
+- `debtlog_append`
+- `settings_set`
+- `context_get_snapshot`
+- `dashboard_get_metrics`
 
 ## 最小调用示例（按顺序）
 
@@ -107,3 +119,8 @@ cwd = "<ABS_PATH_TO_THIS_REPO>"
 ```json
 { "week_start": "2026-01-20", "week_end": "2026-01-26" }
 ```
+
+## 常见问题
+
+- STDIO 模式不要向 stdout 打印任何内容（会破坏 MCP 通道）；日志请输出到 stderr。
+- `category` 是普通字符串；你可以自由用 `math/python/linux/anything`。
