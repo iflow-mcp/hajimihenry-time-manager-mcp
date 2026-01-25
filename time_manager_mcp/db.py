@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -10,6 +11,9 @@ from .utils import now_iso
 
 
 def get_db_path() -> Path:
+    configured = (os.getenv("TIME_MANAGER_MCP_DB_PATH") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
     return Path.cwd() / "data" / "app.db"
 
 
@@ -44,12 +48,14 @@ def _configure_connection(conn: sqlite3.Connection) -> None:
 
 
 def _init_schema(conn: sqlite3.Connection) -> None:
+    _maybe_migrate_tasks_table(conn)
+
     conn.execute(
         """
         CREATE TABLE IF NOT EXISTS tasks (
             task_id TEXT PRIMARY KEY,
             title TEXT NOT NULL,
-            category TEXT NOT NULL CHECK(category IN ('math','python','linux')),
+            category TEXT NOT NULL,
             course_minutes INTEGER NOT NULL,
             estimate_factor REAL NOT NULL DEFAULT 1.0,
             created_at TEXT NOT NULL,
@@ -119,6 +125,42 @@ def _init_schema(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS idx_debt_log_ts ON debt_log(ts);")
     conn.execute("CREATE UNIQUE INDEX IF NOT EXISTS idx_plans_date_version ON plans(date, version);")
     conn.execute("CREATE INDEX IF NOT EXISTS idx_plans_date ON plans(date);")
+
+
+def _maybe_migrate_tasks_table(conn: sqlite3.Connection) -> None:
+    row = conn.execute(
+        "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'tasks';"
+    ).fetchone()
+    sql = (row["sql"] if row is not None else None) or ""
+
+    if "CHECK(category IN" not in sql:
+        return
+
+    conn.execute("PRAGMA foreign_keys = OFF;")
+    conn.execute("DROP TABLE IF EXISTS tasks_new;")
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS tasks_new (
+            task_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL,
+            category TEXT NOT NULL,
+            course_minutes INTEGER NOT NULL,
+            estimate_factor REAL NOT NULL DEFAULT 1.0,
+            created_at TEXT NOT NULL,
+            archived INTEGER NOT NULL DEFAULT 0
+        );
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO tasks_new(task_id, title, category, course_minutes, estimate_factor, created_at, archived)
+        SELECT task_id, title, category, course_minutes, estimate_factor, created_at, archived
+        FROM tasks;
+        """
+    )
+    conn.execute("DROP TABLE tasks;")
+    conn.execute("ALTER TABLE tasks_new RENAME TO tasks;")
+    conn.execute("PRAGMA foreign_keys = ON;")
 
 
 def fetch_unarchived_tasks(conn: sqlite3.Connection) -> list[dict[str, Any]]:
@@ -249,4 +291,3 @@ def upsert_state_current(conn: sqlite3.Connection, energy: str, note: str) -> st
         (updated_at, energy, note),
     )
     return updated_at
-

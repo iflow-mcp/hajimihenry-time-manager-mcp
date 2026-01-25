@@ -7,8 +7,8 @@
 1. 收集输入（尽量一次问清）
    - 当前能量：`low|mid|high`
    - 今日可用时间段（起止）
-   - 任务清单：title/category/course_minutes/estimate_factor（可选）
-   - 债务/占用（可选）：delta_minutes/project_tag
+   - 任务清单：`title/category/course_minutes/estimate_factor`（可选）
+   - 债务/占用（可选）：`delta_minutes/project_tag`
 2. 写入
    - 任务：`tasks_upsert`
    - 当前状态：`state_set_current`

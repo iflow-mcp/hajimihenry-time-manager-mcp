@@ -10,7 +10,7 @@ from .utils import ensure_yyyy_mm_dd
 class TaskInput(BaseModel):
     task_id: str | None = None
     title: str
-    category: Literal["math", "python", "linux"]
+    category: str = Field("general", min_length=1)
     course_minutes: int = Field(..., ge=0)
     estimate_factor: float = Field(1.0)
     archived: bool = False
