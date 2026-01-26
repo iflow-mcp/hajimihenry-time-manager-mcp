@@ -199,6 +199,174 @@ def fetch_state_current(conn: sqlite3.Connection) -> dict[str, Any] | None:
     return {"updated_at": row["updated_at"], "energy": row["energy"], "note": row["note"]}
 
 
+def fetch_latest_plan_day(conn: sqlite3.Connection, date: str) -> dict[str, Any] | None:
+    row = conn.execute(
+        """
+        SELECT plan_id, created_at, date, version, energy, availability_slots_json, items_json
+        FROM plans
+        WHERE date = ?
+        ORDER BY version DESC
+        LIMIT 1;
+        """,
+        (date,),
+    ).fetchone()
+    if row is None:
+        return None
+
+    try:
+        availability_slots = json.loads(row["availability_slots_json"])
+    except json.JSONDecodeError:
+        availability_slots = []
+    if not isinstance(availability_slots, list):
+        availability_slots = []
+
+    try:
+        items = json.loads(row["items_json"])
+    except json.JSONDecodeError:
+        items = []
+    if not isinstance(items, list):
+        items = []
+
+    task_ids = sorted(
+        {
+            item.get("task_id")
+            for item in items
+            if isinstance(item, dict) and isinstance(item.get("task_id"), str) and item.get("task_id")
+        }
+    )
+
+    task_meta: dict[str, dict[str, str]] = {}
+    if task_ids:
+        placeholders = ",".join("?" for _ in task_ids)
+        rows = conn.execute(
+            f"SELECT task_id, title, category FROM tasks WHERE task_id IN ({placeholders});",
+            task_ids,
+        ).fetchall()
+        task_meta = {
+            r["task_id"]: {"title": r["title"], "category": r["category"]}
+            for r in rows
+            if r is not None and r["task_id"] is not None
+        }
+
+    enriched_items: list[dict[str, Any]] = []
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        task_id = item.get("task_id")
+        meta = task_meta.get(task_id) if isinstance(task_id, str) else None
+        if meta is None:
+            enriched_items.append(item)
+            continue
+        enriched_item = dict(item)
+        enriched_item["task_title"] = meta["title"]
+        enriched_item["task_category"] = meta["category"]
+        enriched_items.append(enriched_item)
+
+    return {
+        "plan_id": row["plan_id"],
+        "created_at": row["created_at"],
+        "date": row["date"],
+        "version": int(row["version"]),
+        "energy": row["energy"],
+        "availability_slots": availability_slots,
+        "items": enriched_items,
+    }
+
+
+def fetch_latest_plan_days_range(
+    conn: sqlite3.Connection, start_date: str, end_date: str
+) -> list[dict[str, Any]]:
+    rows = conn.execute(
+        """
+        SELECT p.plan_id, p.created_at, p.date, p.version, p.energy, p.availability_slots_json, p.items_json
+        FROM plans p
+        JOIN (
+            SELECT date, MAX(version) AS max_version
+            FROM plans
+            WHERE date >= ? AND date <= ?
+            GROUP BY date
+        ) latest
+        ON latest.date = p.date AND latest.max_version = p.version
+        ORDER BY p.date ASC;
+        """,
+        (start_date, end_date),
+    ).fetchall()
+
+    parsed: list[dict[str, Any]] = []
+    task_ids: set[str] = set()
+
+    for row in rows:
+        try:
+            availability_slots = json.loads(row["availability_slots_json"])
+        except json.JSONDecodeError:
+            availability_slots = []
+        if not isinstance(availability_slots, list):
+            availability_slots = []
+
+        try:
+            items = json.loads(row["items_json"])
+        except json.JSONDecodeError:
+            items = []
+        if not isinstance(items, list):
+            items = []
+
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            tid = item.get("task_id")
+            if isinstance(tid, str) and tid:
+                task_ids.add(tid)
+
+        parsed.append(
+            {
+                "plan_id": row["plan_id"],
+                "created_at": row["created_at"],
+                "date": row["date"],
+                "version": int(row["version"]),
+                "energy": row["energy"],
+                "availability_slots": availability_slots,
+                "items": items,
+            }
+        )
+
+    task_meta: dict[str, dict[str, str]] = {}
+    if task_ids:
+        ordered_ids = sorted(task_ids)
+        placeholders = ",".join("?" for _ in ordered_ids)
+        task_rows = conn.execute(
+            f"SELECT task_id, title, category FROM tasks WHERE task_id IN ({placeholders});",
+            ordered_ids,
+        ).fetchall()
+        task_meta = {
+            r["task_id"]: {"title": r["title"], "category": r["category"]}
+            for r in task_rows
+            if r is not None and r["task_id"] is not None
+        }
+
+    enriched: list[dict[str, Any]] = []
+    for day in parsed:
+        items = day.get("items", [])
+        if not isinstance(items, list):
+            items = []
+        enriched_items: list[dict[str, Any]] = []
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            tid = item.get("task_id")
+            meta = task_meta.get(tid) if isinstance(tid, str) else None
+            if meta is None:
+                enriched_items.append(item)
+                continue
+            enriched_item = dict(item)
+            enriched_item["task_title"] = meta["title"]
+            enriched_item["task_category"] = meta["category"]
+            enriched_items.append(enriched_item)
+
+        enriched.append({**day, "items": enriched_items})
+
+    return enriched
+
+
 def compute_debt(conn: sqlite3.Connection) -> dict[str, Any]:
     current_minutes = int(
         conn.execute("SELECT COALESCE(SUM(delta_minutes), 0) AS s FROM debt_log;").fetchone()["s"]

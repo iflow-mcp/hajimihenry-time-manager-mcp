@@ -202,6 +202,7 @@ def context_get_snapshot(date: str | None = None) -> dict[str, Any]:
         state_current = db.fetch_state_current(conn)
         debt = db.compute_debt(conn)
         progress = db.compute_progress(conn)
+        plan_day = db.fetch_latest_plan_day(conn, base_date.isoformat())
 
         project_end_date = db.get_setting(conn, "project_end_date")
         if isinstance(project_end_date, str):
@@ -217,6 +218,7 @@ def context_get_snapshot(date: str | None = None) -> dict[str, Any]:
         "state_current": state_current,
         "debt": debt,
         "progress": progress,
+        "plan_day": plan_day,
         "time": {"project_end_date": project_end_date_out, "days_remaining": days_remaining},
     }
 
@@ -307,4 +309,62 @@ def dashboard_get_metrics(week_start: str | None = None, week_end: str | None = 
         },
         "debt_current": debt["current_minutes"],
         "last_state": last_state,
+    }
+
+
+@mcp.tool()
+def plans_get_week(week_start: str | None = None, week_end: str | None = None) -> dict[str, Any]:
+    today = datetime.now(timezone.utc).date()
+
+    if week_start is None and week_end is None:
+        start_date, end_date = compute_default_week_range(today)
+    elif week_start is not None and week_end is None:
+        start_date = ensure_yyyy_mm_dd(week_start)
+        end_date = start_date + timedelta(days=6)
+    elif week_start is None and week_end is not None:
+        end_date = ensure_yyyy_mm_dd(week_end)
+        start_date = end_date - timedelta(days=6)
+    else:
+        start_date = ensure_yyyy_mm_dd(week_start or "")
+        end_date = ensure_yyyy_mm_dd(week_end or "")
+
+    if start_date > end_date:
+        raise ValueError("week_start must be <= week_end")
+
+    start_s = start_date.isoformat()
+    end_s = end_date.isoformat()
+
+    with db.db_conn() as conn:
+        plan_days = db.fetch_latest_plan_days_range(conn, start_s, end_s)
+
+    planned_minutes_total = 0
+    for day in plan_days:
+        items = day.get("items")
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            minutes = item.get("minutes")
+            if isinstance(minutes, int):
+                planned_minutes_total += minutes
+            elif isinstance(minutes, float):
+                planned_minutes_total += int(round(minutes))
+
+    present_dates = {d.get("date") for d in plan_days if isinstance(d.get("date"), str)}
+    missing_dates: list[str] = []
+    cur = start_date
+    while cur <= end_date:
+        s = cur.isoformat()
+        if s not in present_dates:
+            missing_dates.append(s)
+        cur += timedelta(days=1)
+
+    return {
+        "week_start": start_s,
+        "week_end": end_s,
+        "days": plan_days,
+        "planned_minutes_total": planned_minutes_total,
+        "days_with_plans": len(plan_days),
+        "missing_dates": missing_dates,
     }
